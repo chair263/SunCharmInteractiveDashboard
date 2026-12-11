@@ -1,5 +1,5 @@
 # Raspberry Pi setup.sh installs OS-managed system packages with apt.
 # These pip requirements are for non-Pi development environments.
-PySide6==6.8.0.1
+PySide6>=6.10.1,<7
 paho-mqtt>=2.0,<3
 python-can>=4.3,<6

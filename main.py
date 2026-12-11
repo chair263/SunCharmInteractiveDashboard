@@ -11,7 +11,10 @@ import urllib.error
 import urllib.request
 import sys
 import threading
+import sqlite3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QThread, Signal
 from PySide6.QtGui import QCursor, QFont
@@ -23,6 +26,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHeaderView,
     QInputDialog,
     QLineEdit,
@@ -52,6 +56,81 @@ except ImportError:
 
 
 APP_NAME = "FleetDash"
+PROJECT_DIR = Path(__file__).resolve().parent
+MBTILES_PATH = PROJECT_DIR / "Assets" / "osm-2020-02-10-v3.11_england_norfolk.mbtiles"
+MAPLIBRE_FILES = {
+    "maplibre-gl.js": ("application/javascript; charset=utf-8", PROJECT_DIR / "Assets" / "maplibre-gl.js"),
+    "maplibre-gl.css": ("text/css; charset=utf-8", PROJECT_DIR / "Assets" / "maplibre-gl.css"),
+}
+
+
+class MBTilesServer:
+    """Serve compressed vector tiles from the bundled MBTiles archive."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.server = None
+        self.thread = None
+
+    def start(self):
+        if not self.path.is_file():
+            return None
+        archive = str(self.path)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    resource = self.path.split("?", 1)[0].strip("/")
+                    if resource in MAPLIBRE_FILES:
+                        content_type, asset_path = MAPLIBRE_FILES[resource]
+                        data = asset_path.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Cache-Control", "public, max-age=86400")
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    parts = resource.split("/")
+                    if len(parts) != 4 or parts[0] != "tiles" or not parts[3].endswith(".pbf"):
+                        self.send_error(404)
+                        return
+                    zoom, column = int(parts[1]), int(parts[2])
+                    row_xyz = int(parts[3][:-4])
+                    row_tms = (1 << zoom) - 1 - row_xyz
+                    with sqlite3.connect(f"file:{archive}?mode=ro", uri=True, timeout=5) as db:
+                        result = db.execute(
+                            "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
+                            (zoom, column, row_tms),
+                        ).fetchone()
+                    if result is None:
+                        self.send_error(404)
+                        return
+                    data = result[0]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-protobuf")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (ValueError, sqlite3.Error):
+                    self.send_error(400)
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def stop(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
 REMOTE_CONSOLE_URL = os.environ.get(
     "FLEETDASH_REMOTE_CONSOLE_URL",
     "http://venus.local"
@@ -384,6 +463,107 @@ class CerboMqttWorker(QThread):
         self.wait(5000)
 
 
+class SettingsPasswordOverlay(QWidget):
+    """Touch-friendly password keypad drawn inside the dashboard window."""
+
+    password_submitted = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("background-color: rgba(3, 9, 16, 252);")
+
+        overlay_layout = QVBoxLayout(self)
+        overlay_layout.setContentsMargins(16, 16, 16, 16)
+        overlay_layout.addStretch(1)
+        centered = QHBoxLayout()
+        centered.addStretch(1)
+
+        card = QFrame()
+        card.setFixedWidth(380)
+        card.setStyleSheet(
+            "QFrame { background: #0b1b2b; border: 1px solid #214563; border-radius: 16px; }"
+        )
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(14)
+
+        heading = make_label("Enter settings password", 17, TEXT, True)
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(heading)
+
+        self.entry = QLineEdit()
+        self.entry.setEchoMode(QLineEdit.EchoMode.Password)
+        self.entry.setReadOnly(True)
+        self.entry.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.entry.setMinimumHeight(54)
+        self.entry.setStyleSheet(
+            "QLineEdit { color: #f2f7ff; background: #06111d; border: 1px solid #214563; "
+            "border-radius: 10px; font-size: 24px; padding: 6px; }"
+        )
+        layout.addWidget(self.entry)
+
+        self.error_label = make_label("", 10, RED, True)
+        self.error_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.error_label)
+
+        keypad = QGridLayout()
+        keypad.setSpacing(10)
+        for digit in range(1, 10):
+            button = self._key_button(str(digit))
+            button.clicked.connect(lambda _checked=False, value=str(digit): self._append(value))
+            keypad.addWidget(button, (digit - 1) // 3, (digit - 1) % 3)
+        clear_button = self._key_button("Clear", smaller=True)
+        clear_button.clicked.connect(self.entry.clear)
+        keypad.addWidget(clear_button, 3, 0)
+        zero_button = self._key_button("0")
+        zero_button.clicked.connect(lambda: self._append("0"))
+        keypad.addWidget(zero_button, 3, 1)
+        backspace_button = self._key_button("⌫", smaller=True)
+        backspace_button.setToolTip("Delete the last digit")
+        backspace_button.clicked.connect(lambda: self.entry.setText(self.entry.text()[:-1]))
+        keypad.addWidget(backspace_button, 3, 2)
+        layout.addLayout(keypad)
+
+        actions = QHBoxLayout()
+        cancel = QPushButton("Cancel")
+        cancel.setMinimumHeight(54)
+        cancel.clicked.connect(self.cancelled.emit)
+        enter = QPushButton("Enter")
+        enter.setMinimumHeight(54)
+        enter.setDefault(True)
+        enter.setStyleSheet("QPushButton { background: #07569a; color: white; font-weight: bold; }")
+        enter.clicked.connect(lambda: self.password_submitted.emit(self.entry.text()))
+        actions.addWidget(cancel)
+        actions.addWidget(enter)
+        layout.addLayout(actions)
+
+        centered.addWidget(card)
+        centered.addStretch(1)
+        overlay_layout.addLayout(centered)
+        overlay_layout.addStretch(1)
+
+    @staticmethod
+    def _key_button(text, smaller=False):
+        button = QPushButton(text)
+        button.setMinimumSize(90, 64)
+        button.setStyleSheet(
+            "QPushButton { color: #f2f7ff; background: #10263a; border: 1px solid #214563; "
+            f"border-radius: 10px; font-size: {'15' if smaller else '24'}px; }}"
+            "QPushButton:pressed { background: #07569a; }"
+        )
+        return button
+
+    def _append(self, value):
+        self.error_label.clear()
+        self.entry.setText(self.entry.text() + value)
+
+    def show_error(self):
+        self.entry.clear()
+        self.error_label.setText("Incorrect password. Try again.")
+
+
 class SettingsDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
@@ -677,7 +857,12 @@ class FleetDash(QMainWindow):
         self.mqtt_worker = None
         self.map_web = None
         self.map_html = None
+        self.settings_password_overlay = None
+        self.mbtiles_server = MBTilesServer(MBTILES_PATH)
+        self.map_tile_url = self.mbtiles_server.start()
         self.console_web = None
+        self.console_loaded = False
+        self.console_url_to_load = None
         self.last_vrm_values = None
         self.vrm_status_text = "VRM not connected"
         self.current_page = "map"
@@ -756,10 +941,8 @@ class FleetDash(QMainWindow):
         self.clock_timer.timeout.connect(self.update_clock)
         self.clock_timer.start(1000)
         self.update_clock()
-        token = os.environ.get("FLEETDASH_VRM_TOKEN", "")
-        site_id = self.settings.value("vrm_site_id", "")
-        if token and site_id:
-            self.start_vrm(token, site_id, self.settings.value("vrm_soc_code", "SOC"), self.settings.value("vrm_speed_code", ""), int(self.settings.value("vrm_poll_seconds", 30)))
+        # VRM's API is cloud-hosted; only start it when the user explicitly
+        # chooses Save and connect in Settings.
         mqtt_host = self.settings.value("mqtt_host", "venus.local")
         mqtt_portal_id = self.settings.value("mqtt_portal_id", "c0619abc90ff")
         if mqtt_host and mqtt_portal_id:
@@ -772,11 +955,15 @@ class FleetDash(QMainWindow):
         if self.mqtt_worker is not None:
             self.mqtt_worker.stop()
             self.mqtt_worker = None
+        self.mbtiles_server.stop()
         super().closeEvent(event)
 
     def position_floating_nav(self):
         root = self.centralWidget()
         if root is not None:
+            if self.settings_password_overlay is not None:
+                self.nav_panel.hide()
+                return
             margin = 18
             x = max(margin, (root.width() - self.nav_panel.width()) // 2)
             y = root.height() - self.nav_panel.height() - margin
@@ -786,10 +973,17 @@ class FleetDash(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.position_floating_nav()
+        if self.settings_password_overlay is not None:
+            root = self.centralWidget()
+            self.settings_password_overlay.setGeometry(root.rect())
+            self.settings_password_overlay.raise_()
 
     def update_floating_nav(self):
         root = self.centralWidget()
         if root is None:
+            return
+        if self.settings_password_overlay is not None:
+            self.nav_panel.hide()
             return
         pointer = root.mapFromGlobal(QCursor.pos())
         near_bottom = root.rect().contains(pointer) and pointer.y() >= root.height() - 100
@@ -874,19 +1068,39 @@ class FleetDash(QMainWindow):
 
     def refresh_embedded_pages(self):
         if self.map_web is not None and self.map_html is not None:
-            self.map_web.setHtml(self.map_html, QUrl("https://localhost/"))
-        if self.console_web is not None:
+            self.map_web.setHtml(self.map_html, QUrl((self.map_tile_url or "https://localhost") + "/"))
+        if self.console_web is not None and self.console_loaded:
             self.console_web.reload()
 
     def open_settings(self):
-        password, ok = QInputDialog.getText(self, "FleetDash Settings", "Enter settings password:", QLineEdit.EchoMode.Password)
-        if not ok:
+        if self.settings_password_overlay is not None:
             return
+        root = self.centralWidget()
+        overlay = SettingsPasswordOverlay(root)
+        self.settings_password_overlay = overlay
+        overlay.password_submitted.connect(self.check_settings_password)
+        overlay.cancelled.connect(self.close_settings_password)
+        overlay.setGeometry(root.rect())
+        overlay.show()
+        overlay.raise_()
+        self.nav_panel.hide()
+
+    def check_settings_password(self, password):
         stored = self.settings.value("password_hash") or password_digest("7935")
-        if not hmac.compare_digest(password_digest(password), stored):
-            QMessageBox.warning(self, "Access denied", "Incorrect password.")
+        if hmac.compare_digest(password_digest(password), stored):
+            self.close_settings_password()
+            SettingsDialog(self).exec()
             return
-        SettingsDialog(self).exec()
+        if self.settings_password_overlay is not None:
+            self.settings_password_overlay.show_error()
+
+    def close_settings_password(self):
+        overlay = self.settings_password_overlay
+        if overlay is None:
+            return
+        self.settings_password_overlay = None
+        overlay.hide()
+        overlay.deleteLater()
 
     def apply_theme(self, theme):
         global BLUE
@@ -915,6 +1129,9 @@ class FleetDash(QMainWindow):
         self.current_page = page
         self.clear_content()
         self.content_layout.addWidget(self.pages[page])
+        if page == "console" and self.console_web is not None and not self.console_loaded:
+            self.console_web.setUrl(QUrl(self.console_url_to_load or REMOTE_CONSOLE_URL))
+            self.console_loaded = True
         if page == "map" and hasattr(self, "map_web") and self.map_web is not None:
             QTimer.singleShot(250, self.refresh_map_layout)
         for key, button in self.nav_buttons.items():
@@ -942,82 +1159,60 @@ class FleetDash(QMainWindow):
             web.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             html = r"""
             <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-            <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
-            <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+            <link rel="stylesheet" href="maplibre-gl.css"/>
+            <script src="maplibre-gl.js"></script>
             <style>
-            html,body,#map{height:100%;margin:0;background:#0b1b2b}
+            html,body,#map{height:100%;margin:0;background:#0b1b2b;overflow:hidden}
             .boat-wrap{width:46px;height:66px;filter:drop-shadow(0 2px 5px #001);transform-origin:50% 50%}
             .boat-wrap svg{display:block;width:100%;height:100%}
-            .leaflet-div-icon.boat-icon{background:transparent;border:0}
             .gauge.position{font-size:12px;min-width:130px}
-            .map-hud{display:flex;flex-wrap:wrap;gap:8px;max-width:calc(100vw - 150px);pointer-events:auto;margin:12px}
+            .map-hud{position:absolute;z-index:3;top:0;left:0;display:flex;flex-wrap:wrap;gap:8px;max-width:calc(100vw - 150px);pointer-events:none;margin:12px}
             .gauge{min-width:88px;padding:9px 12px;border:1px solid rgba(138,186,255,.38);border-radius:12px;
               background:rgba(6,17,29,.88);box-shadow:0 4px 16px rgba(0,0,0,.28);color:#f2f7ff;
               font:700 18px Arial,sans-serif;backdrop-filter:blur(8px)}
             .gauge small{display:block;margin-bottom:3px;color:#a6bbcf;font-size:10px;letter-spacing:.09em;text-transform:uppercase}
             .gauge .soc{color:#27d49a}.gauge .speed{color:#43cfff}
-            .battery-panel{display:flex;gap:8px;padding:9px;border:1px solid rgba(138,186,255,.42);border-radius:16px;
+            .battery-panel{position:absolute;z-index:3;bottom:14px;left:14px;display:flex;gap:8px;padding:9px;border:1px solid rgba(138,186,255,.42);border-radius:16px;
               background:rgba(6,17,29,.9);box-shadow:0 4px 16px rgba(0,0,0,.32);backdrop-filter:blur(8px)}
             .battery-dial{--fill:0%;--dial:#27d49a;width:64px;height:64px;position:relative;display:grid;place-items:center;
               border-radius:50%;background:conic-gradient(var(--dial) var(--fill),rgba(138,186,255,.18) 0)}
             .battery-dial:before{content:"";position:absolute;inset:5px;border-radius:50%;background:#071523;border:1px solid rgba(138,186,255,.25)}
             .battery-center{position:relative;z-index:1;text-align:center;color:#f2f7ff;font:700 12px Arial,sans-serif}
             .battery-center small{display:block;margin-bottom:3px;color:#a6bbcf;font:700 8px Arial,sans-serif;letter-spacing:.08em}
-            .recenter{border:1px solid #08a8ff;border-radius:10px;
+            .recenter{position:absolute;z-index:3;top:14px;right:14px;border:1px solid #08a8ff;border-radius:10px;
               padding:10px 13px;background:rgba(6,17,29,.9);color:#f2f7ff;font:700 12px Arial,sans-serif;
               box-shadow:0 4px 16px rgba(0,0,0,.28);cursor:pointer}
             .recenter:hover{background:#07569a}.recenter.following{border-color:#27d49a}
             </style></head>
             <body>
             <div id="map"></div>
+            <div class="map-hud"><div class="gauge"><small>Speed over ground</small><span class="speed" id="speed">--</span></div><div class="gauge"><small>Course</small><span class="speed" id="course">--</span></div><div class="gauge position"><small>Position</small><span id="position">Waiting for GPS</span></div></div>
+            <div class="battery-panel"><div class="battery-dial" id="voltageDial" style="--dial:#43cfff"><div class="battery-center"><small>VOLTS</small><span id="batteryVoltage">--</span></div></div><div class="battery-dial" id="currentDial" style="--dial:#ffbd4a"><div class="battery-center"><small>AMPS</small><span id="batteryCurrent">--</span></div></div><div class="battery-dial" id="socDial" style="--dial:#27d49a"><div class="battery-center"><small>SOC</small><span id="batterySoc">--</span></div></div></div>
+            <button id="recenter" class="recenter following" type="button">◎ Follow boat</button>
             <script>
-            let boatPosition=[0,0];
+            const barnesBrinkcraft=[1.41003,52.71117];
+            const norfolkBounds=[[0.15447,52.35478],[1.992789,53.35573]];
+            let boatPosition=barnesBrinkcraft;
             let hasGpsFix=false;
-            const map=L.map('map',{zoomControl:false}).setView(boatPosition,2);
-            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
-              maxZoom:19, attribution:'© OpenStreetMap contributors'
-            }).addTo(map);
-            L.control.zoom({position:'bottomright'}).addTo(map);
-            const boat=L.marker(boatPosition,{
-              icon:L.divIcon({className:'boat-icon',html:'<div class="boat-wrap" id="boatIcon"><svg viewBox="0 0 48 72" aria-label="Boat facing north"><path d="M24 2 C17 10 10 25 10 46 C10 58 16 67 24 70 C32 67 38 58 38 46 C38 25 31 10 24 2Z" fill="#08a8ff" stroke="#f2f7ff" stroke-width="3"/><path d="M17 29 L31 29 L34 43 L14 43Z" fill="#dff5ff" stroke="#07569a" stroke-width="2"/><path d="M20 47 L28 47 L28 56 L20 56Z" fill="#07569a"/></svg></div>',iconSize:[46,66],iconAnchor:[23,33]})
-            }).addTo(map).bindPopup('Current vessel position');
-            boat.setOpacity(0);
-            L.control.scale({imperial:false,position:'bottomright'}).addTo(map);
-            const hudControl=L.control({position:'topleft'});
-            hudControl.onAdd=function(){
-              const container=L.DomUtil.create('div','map-hud');
-              container.innerHTML='<div class="gauge"><small>Speed over ground</small><span class="speed" id="speed">--</span></div><div class="gauge"><small>Course</small><span class="speed" id="course">--</span></div><div class="gauge position"><small>Position</small><span id="position">Waiting for GPS</span></div>';
-              L.DomEvent.disableClickPropagation(container);
-              L.DomEvent.disableScrollPropagation(container);
-              return container;
-            };
-            hudControl.addTo(map);
-            const batteryControl=L.control({position:'bottomleft'});
-            batteryControl.onAdd=function(){
-              const container=L.DomUtil.create('div','battery-panel');
-              container.innerHTML='<div class="battery-dial" id="voltageDial" style="--dial:#43cfff"><div class="battery-center"><small>VOLTS</small><span id="batteryVoltage">--</span></div></div><div class="battery-dial" id="currentDial" style="--dial:#ffbd4a"><div class="battery-center"><small>AMPS</small><span id="batteryCurrent">--</span></div></div><div class="battery-dial" id="socDial" style="--dial:#27d49a"><div class="battery-center"><small>SOC</small><span id="batterySoc">--</span></div></div>';
-              L.DomEvent.disableClickPropagation(container);
-              L.DomEvent.disableScrollPropagation(container);
-              return container;
-            };
-            batteryControl.addTo(map);
-            const recenterControl=L.control({position:'topright'});
-            recenterControl.onAdd=function(){
-              const container=L.DomUtil.create('div','leaflet-control');
-              const button=L.DomUtil.create('button','recenter following',container);
-              button.id='recenter';
-              button.type='button';
-              button.title='Center the map on the boat';
-              button.textContent='◎ Follow boat';
-              button.addEventListener('click',()=>{
-                setFollowing(true);
-                map.setView(boatPosition,Math.max(map.getZoom(),13),{animate:true});
-              });
-              L.DomEvent.disableClickPropagation(container);
-              L.DomEvent.disableScrollPropagation(container);
-              return container;
-            };
-            recenterControl.addTo(map);
+            const tileBase='__TILE_SERVER__';
+            const map=new maplibregl.Map({container:'map',center:boatPosition,zoom:14,minZoom:8,maxZoom:18,
+              maxBounds:norfolkBounds,renderWorldCopies:false,
+              style:{version:8,sources:{norfolk:{type:'vector',tiles:[tileBase+'/tiles/{z}/{x}/{y}.pbf'],minzoom:0,maxzoom:14,bounds:[0.15447,52.35478,1.992789,53.35573]}},
+              layers:[
+                {id:'background',type:'background',paint:{'background-color':'#dce7d6'}},
+                {id:'water',type:'fill',source:'norfolk','source-layer':'water',paint:{'fill-color':'#9cc8df'}},
+                {id:'waterway',type:'line',source:'norfolk','source-layer':'waterway',paint:{'line-color':'#9cc8df','line-width':1.2}},
+                {id:'landcover',type:'fill',source:'norfolk','source-layer':'landcover',paint:{'fill-color':'#d2dfc8','fill-opacity':0.75}},
+                {id:'landuse',type:'fill',source:'norfolk','source-layer':'landuse',paint:{'fill-color':'#d8e2cb','fill-opacity':0.65}},
+                {id:'building',type:'fill',source:'norfolk','source-layer':'building',minzoom:12,paint:{'fill-color':'#d7d2c7','fill-outline-color':'#c1bcaf'}},
+                {id:'roads-casing',type:'line',source:'norfolk','source-layer':'transportation',filter:['in',['get','class'],['literal',['motorway','trunk','primary','secondary']]],paint:{'line-color':'#fff4d6','line-width':['interpolate',['linear'],['zoom'],5,1,12,5]}},
+                {id:'roads',type:'line',source:'norfolk','source-layer':'transportation',paint:{'line-color':'#f7f4ec','line-width':['interpolate',['linear'],['zoom'],5,0.35,12,2.2]}}
+              ]}});
+            map.addControl(new maplibregl.NavigationControl({showCompass:true}),'bottom-right');
+            map.addControl(new maplibregl.AttributionControl({customAttribution:'© OpenStreetMap contributors'}),'bottom-right');
+            const boatElement=document.createElement('div');boatElement.className='boat-wrap';boatElement.id='boatIcon';
+            boatElement.innerHTML='<svg viewBox="0 0 48 72" aria-label="Boat facing north"><path d="M24 2 C17 10 10 25 10 46 C10 58 16 67 24 70 C32 67 38 58 38 46 C38 25 31 10 24 2Z" fill="#08a8ff" stroke="#f2f7ff" stroke-width="3"/><path d="M17 29 L31 29 L34 43 L14 43Z" fill="#dff5ff" stroke="#07569a" stroke-width="2"/><path d="M20 47 L28 47 L28 56 L20 56Z" fill="#07569a"/></svg>';
+            const boat=new maplibregl.Marker({element:boatElement,anchor:'center'}).setLngLat(boatPosition).addTo(map);boatElement.style.display='none';
             function setDial(id,value,text,percent){
               if(!Number.isFinite(percent)) return;
               document.getElementById(id).style.setProperty('--fill',Math.max(0,Math.min(100,percent))+"%");
@@ -1037,12 +1232,12 @@ class FleetDash(QMainWindow):
                 document.getElementById("boatIcon").style.transform="rotate("+heading+"deg)";
               }
               if(Number.isFinite(lat)&&Number.isFinite(lon)&&Math.abs(lat)<=90&&Math.abs(lon)<=180){
-                boatPosition=[lat,lon];
-                boat.setLatLng(boatPosition);
-                boat.setOpacity(1);
+                boatPosition=[lon,lat];
+                boat.setLngLat(boatPosition);
+                boatElement.style.display='block';
                 document.getElementById("position").textContent=lat.toFixed(5)+", "+lon.toFixed(5);
-                if(!hasGpsFix){map.setView(boatPosition,13,{animate:false});hasGpsFix=true;}
-                else if(following && map.distance(map.getCenter(),boatPosition)>1) map.panTo(boatPosition,{animate:false});
+                if(!hasGpsFix){map.jumpTo({center:boatPosition,zoom:13});hasGpsFix=true;}
+                else if(following) map.jumpTo({center:boatPosition});
               }
             };
             let following=true;
@@ -1050,17 +1245,25 @@ class FleetDash(QMainWindow):
             function setFollowing(value){
               following=value;
               recenter.classList.toggle('following',following);
-              recenter.textContent=following?'◎ Following boat':'◎ Recenter on boat';
+              recenter.textContent=following?'◎ Following boat':'◎ Follow boat';
             }
+            recenter.addEventListener('click',()=>{setFollowing(true);map.flyTo({center:boatPosition,zoom:Math.max(map.getZoom(),13)});});
             map.on('dragstart',()=>setFollowing(false));
-            window.refreshFleetMap=function(){map.invalidateSize({animate:false});};
-            setTimeout(()=>map.invalidateSize({animate:false}),250);
+            window.refreshFleetMap=function(){map.resize();};
+            setTimeout(()=>map.resize(),250);
             </script></body></html>
             """
+            html = html.replace("__TILE_SERVER__", self.map_tile_url or "")
             self.map_web = web
             self.map_html = html
             web.loadFinished.connect(self.push_map_values)
-            web.setHtml(self.map_html, QUrl("https://localhost/"))
+            if self.map_tile_url is None:
+                html = html.replace(
+                    "<div id=\"map\"></div>",
+                    "<div id=\"map\"></div><div style=\"position:absolute;z-index:5;top:45%;left:10%;right:10%;text-align:center;color:white;font:16px Arial\">Norfolk map file is missing from the Assets folder.</div>",
+                )
+                self.map_html = html
+            web.setHtml(self.map_html, QUrl((self.map_tile_url or "https://localhost") + "/"))
             map_layout.addWidget(web, 1)
         else:
             map_layout.addWidget(make_label("Map preview needs PySide6 Qt WebEngine.", 14, MUTED, True))
@@ -1167,7 +1370,8 @@ class FleetDash(QMainWindow):
             browser = QWebEngineView()
             self.console_web = browser
             console_url = self.settings.value("vrm_url", REMOTE_CONSOLE_URL)
-            browser.setUrl(QUrl(console_url))
+            self.console_url_to_load = console_url
+            self.console_loaded = False
             browser_layout.addWidget(browser)
             layout.addWidget(browser_panel, 1)
             note = make_label(
