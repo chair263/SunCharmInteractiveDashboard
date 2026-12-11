@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import urllib.error
 import urllib.request
@@ -130,6 +131,8 @@ try:
     import can as python_can
 except ImportError:
     python_can = None
+
+import paho.mqtt.client as mqtt
 
 
 def password_digest(value):
@@ -262,6 +265,125 @@ class VrmPoller(QThread):
     def stop(self):
         self._stopping = True
         self.wait(10000)
+
+
+class CerboMqttWorker(QThread):
+    """Maintain a Victron MQTT subscription and its required keepalive."""
+    values_received = Signal(float, float, float, float, float, float, float, str)
+    status_changed = Signal(str)
+
+    def __init__(self, host, port, portal_id, parent=None):
+        super().__init__(parent)
+        self.host = host.strip()
+        self.port = int(port)
+        self.portal_id = portal_id.strip()
+        self.echo_token = secrets.token_hex(8)
+        self._stopping = False
+        self._values = {"soc": float("nan"), "speed": float("nan"), "lat": float("nan"),
+                        "lon": float("nan"), "course": float("nan"), "voltage": float("nan"),
+                        "current": float("nan")}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _number(payload):
+        try:
+            if isinstance(payload, bytes):
+                payload = payload.decode("utf-8")
+            data = json.loads(payload)
+            value = data.get("value") if isinstance(data, dict) else data
+            return float(value)
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+            return float("nan")
+
+    def run(self):
+        if mqtt is None:
+            self.status_changed.emit("MQTT unavailable: install paho-mqtt")
+            return
+        try:
+            try:
+                client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="sun_charm_dashboard")
+            except AttributeError:  # paho-mqtt 1.x
+                client = mqtt.Client(client_id="sun_charm_dashboard")
+
+            def on_connect(client, userdata, flags, reason_code, properties=None):
+                # Paho 2.x supplies ReasonCode objects; older releases use an int.
+                failed = reason_code.is_failure if hasattr(reason_code, "is_failure") else reason_code != 0
+                if failed:
+                    self.status_changed.emit(f"Cerbo MQTT connection failed: {reason_code}")
+                    return
+                client.subscribe(f"N/{self.portal_id}/#")
+                client.subscribe("suncharm/cerbo/battery/#")
+                initial_keepalive = json.dumps({
+                    "keepalive-options": [{"full-publish-completed-echo": self.echo_token}]
+                })
+                client.publish(f"R/{self.portal_id}/keepalive", payload=initial_keepalive, qos=0, retain=False)
+                self.status_changed.emit(f"Cerbo MQTT connected to {self.host}")
+
+            def on_disconnect(client, userdata, *args):
+                if self._stopping:
+                    return
+                reason = args[-2] if len(args) >= 2 else (args[-1] if args else "unknown reason")
+                self.status_changed.emit(f"Cerbo MQTT connection lost: {reason}")
+
+            def on_message(client, userdata, message):
+                if message.topic == f"N/{self.portal_id}/full_publish_completed":
+                    try:
+                        completion = json.loads(message.payload.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        return
+                    if completion.get("full-publish-completed-echo") == self.echo_token:
+                        self.status_changed.emit("Cerbo MQTT connected; initial full publish completed")
+                    return
+                suffix = message.topic.split(f"N/{self.portal_id}/", 1)[-1].lower()
+                value = self._number(message.payload)
+                if value != value:
+                    return
+                key = None
+                mappings = {
+                    "soc": ("/dc/battery/soc", "/battery/soc"),
+                    "voltage": ("/dc/battery/voltage", "/battery/voltage"),
+                    "current": ("/dc/battery/current", "/battery/current"),
+                    "speed": ("/gps/speed", "/speed"),
+                    "lat": ("/gps/latitude", "/latitude"),
+                    "lon": ("/gps/longitude", "/longitude"),
+                    "course": ("/gps/course", "/gps/heading", "/course"),
+                }
+                for name, endings in mappings.items():
+                    if any(suffix.endswith(end) for end in endings):
+                        key = name
+                        break
+                if key:
+                    with self._lock:
+                        self._values[key] = value
+                        v = self._values.copy()
+                    self.values_received.emit(v["soc"], v["speed"], v["lat"], v["lon"],
+                                              v["course"], v["voltage"], v["current"],
+                                              "Victron Cerbo MQTT")
+
+            client.on_connect = on_connect
+            client.on_disconnect = on_disconnect
+            client.on_message = on_message
+            client.connect(self.host, self.port, keepalive=60)
+            client.loop_start()
+            last_keepalive = time.monotonic()
+            while not self._stopping:
+                if time.monotonic() - last_keepalive >= 30:
+                    client.publish(f"R/{self.portal_id}/keepalive",
+                                   payload=json.dumps({"keepalive-options": ["suppress-republish"]}),
+                                   qos=0, retain=False)
+                    last_keepalive = time.monotonic()
+                self.msleep(200)
+            client.loop_stop()
+            client.disconnect()
+            self.status_changed.emit("Cerbo MQTT disconnected")
+        except Exception as exc:
+            self.status_changed.emit(f"Cerbo MQTT error: {exc}")
+
+    def stop(self):
+        self._stopping = True
+        self.wait(5000)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
@@ -320,6 +442,36 @@ class SettingsDialog(QDialog):
         self.diagnostics_label.setPlaceholderText("Available API diagnostic codes will appear here after a successful connection.")
         vrm_form.addRow("Available codes", self.diagnostics_label)
         self.tabs.addTab(vrm_tab, "VRM API")
+
+        mqtt_tab = QWidget()
+        mqtt_form = QFormLayout(mqtt_tab)
+        self.mqtt_host_edit = QLineEdit(self.settings.value("mqtt_host", "venus.local"))
+        self.mqtt_host_edit.setPlaceholderText("Cerbo IP address or hostname")
+        self.mqtt_port = QSpinBox()
+        self.mqtt_port.setRange(1, 65535)
+        self.mqtt_port.setValue(int(self.settings.value("mqtt_port", 1883)))
+        self.mqtt_portal_edit = QLineEdit(self.settings.value("mqtt_portal_id", "c0619abc90ff"))
+        self.mqtt_status = make_label("MQTT not connected. Requires paho-mqtt.", 9, MUTED)
+        self.mqtt_status.setWordWrap(True)
+        mqtt_form.addRow("Cerbo address", self.mqtt_host_edit)
+        mqtt_form.addRow("MQTT port", self.mqtt_port)
+        mqtt_form.addRow("VRM Portal ID", self.mqtt_portal_edit)
+        mqtt_form.addRow("Status", self.mqtt_status)
+        mqtt_buttons = QHBoxLayout()
+        self.mqtt_save_button = QPushButton("Save settings")
+        self.mqtt_save_button.clicked.connect(self.save_mqtt_config)
+        self.mqtt_start_button = QPushButton("Connect")
+        self.mqtt_start_button.clicked.connect(self.connect_mqtt)
+        self.mqtt_disconnect_button = QPushButton("Disconnect")
+        self.mqtt_disconnect_button.clicked.connect(self.disconnect_mqtt)
+        mqtt_buttons.addWidget(self.mqtt_save_button)
+        mqtt_buttons.addWidget(self.mqtt_start_button)
+        mqtt_buttons.addWidget(self.mqtt_disconnect_button)
+        mqtt_form.addRow(mqtt_buttons)
+        mqtt_note = make_label("Subscribes to N/<Portal ID>/# and sends the initial and 30-second keepalive messages. Install paho-mqtt in this Python environment if needed: pip install paho-mqtt", 9, MUTED)
+        mqtt_note.setWordWrap(True)
+        mqtt_form.addRow(mqtt_note)
+        self.tabs.addTab(mqtt_tab, "Cerbo MQTT")
 
         can_tab = QWidget()
         can_layout = QVBoxLayout(can_tab)
@@ -404,6 +556,28 @@ class SettingsDialog(QDialog):
         self.settings.setValue("vrm_poll_seconds", self.api_interval.value())
         self.window.start_vrm(self.api_token_edit.text(), self.site_id_edit.text(), self.soc_code_edit.text(), self.speed_code_edit.text(), self.api_interval.value())
 
+    def save_mqtt_config(self):
+        host = self.mqtt_host_edit.text().strip()
+        portal_id = self.mqtt_portal_edit.text().strip()
+        if not host or not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", portal_id):
+            QMessageBox.warning(self, "MQTT settings required", "Enter the Cerbo address and a valid Portal ID.")
+            return False
+        self.settings.setValue("mqtt_host", host)
+        self.settings.setValue("mqtt_port", self.mqtt_port.value())
+        self.settings.setValue("mqtt_portal_id", portal_id)
+        self.mqtt_status.setText("MQTT settings saved.")
+        return True
+
+    def connect_mqtt(self):
+        if not self.save_mqtt_config():
+            return
+        host = self.mqtt_host_edit.text().strip()
+        portal_id = self.mqtt_portal_edit.text().strip()
+        self.window.start_mqtt(host, self.mqtt_port.value(), portal_id)
+
+    def disconnect_mqtt(self):
+        self.window.stop_mqtt()
+
     def save_settings(self):
         old_url = self.settings.value("vrm_url", REMOTE_CONSOLE_URL)
         new_url = self.url_edit.text().strip()
@@ -418,6 +592,9 @@ class SettingsDialog(QDialog):
         self.settings.setValue("vrm_soc_code", self.soc_code_edit.text().strip() or "SOC")
         self.settings.setValue("vrm_speed_code", self.speed_code_edit.text().strip() or "")
         self.settings.setValue("vrm_poll_seconds", self.api_interval.value())
+        self.settings.setValue("mqtt_host", self.mqtt_host_edit.text().strip())
+        self.settings.setValue("mqtt_port", self.mqtt_port.value())
+        self.settings.setValue("mqtt_portal_id", self.mqtt_portal_edit.text().strip())
         if old_url != new_url:
             self.window.reload_console(new_url)
         self.window.apply_theme(self.theme_box.currentText())
@@ -497,6 +674,11 @@ class FleetDash(QMainWindow):
         self.resize(900, 1200)
         self.settings = __import__("PySide6.QtCore", fromlist=["QSettings"]).QSettings(APP_NAME, APP_NAME)
         self.vrm_worker = None
+        self.mqtt_worker = None
+        self.map_web = None
+        self.map_html = None
+        self.console_web = None
+        self.last_vrm_values = None
         self.vrm_status_text = "VRM not connected"
         self.current_page = "map"
         self.switch_names = ["Navigation Lights", "Anchor Light", "Cabin Lights", "Bilge Pump", "Water Pump", "Fridge", "Shore Power"]
@@ -515,6 +697,10 @@ class FleetDash(QMainWindow):
         settings_button = QPushButton("⚙ Settings")
         settings_button.clicked.connect(self.open_settings)
         top.addWidget(settings_button)
+        refresh_button = QPushButton("↻ Refresh pages")
+        refresh_button.setToolTip("Reload the map and Cerbo Remote Console")
+        refresh_button.clicked.connect(self.refresh_embedded_pages)
+        top.addWidget(refresh_button)
         top.addWidget(make_label("FleetDash", 18, TEXT, True))
         top.addStretch()
         self.clock_label = make_label("", 11, MUTED)
@@ -574,11 +760,18 @@ class FleetDash(QMainWindow):
         site_id = self.settings.value("vrm_site_id", "")
         if token and site_id:
             self.start_vrm(token, site_id, self.settings.value("vrm_soc_code", "SOC"), self.settings.value("vrm_speed_code", ""), int(self.settings.value("vrm_poll_seconds", 30)))
+        mqtt_host = self.settings.value("mqtt_host", "venus.local")
+        mqtt_portal_id = self.settings.value("mqtt_portal_id", "c0619abc90ff")
+        if mqtt_host and mqtt_portal_id:
+            self.start_mqtt(mqtt_host, int(self.settings.value("mqtt_port", 1883)), mqtt_portal_id)
 
     def closeEvent(self, event):
         if self.vrm_worker is not None:
             self.vrm_worker.stop()
             self.vrm_worker = None
+        if self.mqtt_worker is not None:
+            self.mqtt_worker.stop()
+            self.mqtt_worker = None
         super().closeEvent(event)
 
     def position_floating_nav(self):
@@ -627,7 +820,7 @@ class FleetDash(QMainWindow):
 
     def set_vrm_status(self, status):
         self.vrm_status_text = status
-        color = GREEN if status.startswith("VRM connected") else AMBER
+        color = GREEN if "connected" in status.lower() else AMBER
         self.vrm_status_label.setText("● " + status)
         self.vrm_status_label.setStyleSheet(f"color: {color}; background: transparent;")
         if status.startswith("VRM error"):
@@ -635,24 +828,55 @@ class FleetDash(QMainWindow):
             self.gps_status_label.setStyleSheet(f"color: {AMBER}; background: transparent;")
         for dialog in self.findChildren(SettingsDialog):
             dialog.vrm_status.setText(status)
+            if "MQTT" in status:
+                dialog.mqtt_status.setText(status)
+
+    def start_mqtt(self, host, port, portal_id):
+        self.stop_mqtt()
+        worker = CerboMqttWorker(host, port, portal_id, self)
+        self.mqtt_worker = worker
+        worker.values_received.connect(self.update_vrm_values)
+        worker.status_changed.connect(
+            lambda status, source=worker: self.set_vrm_status(status)
+            if self.mqtt_worker is source else None
+        )
+        self.set_vrm_status(f"Cerbo MQTT connecting to {host}:{port}…")
+        worker.start()
+
+    def stop_mqtt(self):
+        if self.mqtt_worker is not None:
+            worker = self.mqtt_worker
+            self.mqtt_worker = None
+            worker.stop()
+            self.set_vrm_status("Cerbo MQTT disconnected")
     def update_vrm_values(self, soc, speed, latitude, longitude, course, voltage, current, codes):
-        if hasattr(self, "map_web") and self.map_web is not None:
-            soc_js = "null" if soc != soc else str(soc)
-            speed_js = "null" if speed != speed else str(speed)
-            lat_js = "null" if latitude != latitude else str(latitude)
-            lon_js = "null" if longitude != longitude else str(longitude)
-            course_js = "null" if course != course else str(course)
-            self.map_web.page().runJavaScript(f"window.setVrmData({soc_js},{speed_js},{lat_js},{lon_js},{course_js})")
+        incoming = (soc, speed, latitude, longitude, course, voltage, current)
+        previous = self.last_vrm_values or (float("nan"),) * len(incoming)
+        self.last_vrm_values = tuple(
+            value if value == value else old_value
+            for value, old_value in zip(incoming, previous)
+        )
+        soc, speed, latitude, longitude, course, voltage, current = self.last_vrm_values
+        self.push_map_values()
         if latitude == latitude and longitude == longitude:
             self.gps_status_label.setText("● GPS • Fix received")
             self.gps_status_label.setStyleSheet(f"color: {GREEN}; background: transparent;")
-        if voltage == voltage:
-            self.voltage_label.setText(f"{voltage:.1f} V")
-        if current == current:
-            self.current_label.setText(f"{current:.1f} A")
         for widget in self.findChildren(QPlainTextEdit):
             if widget.isReadOnly() and widget.placeholderText().startswith("Available API diagnostic"):
                 widget.setPlainText(codes or "No diagnostic codes returned")
+
+    def push_map_values(self, load_finished=True):
+        if not load_finished or self.map_web is None or self.last_vrm_values is None:
+            return
+        values = self.last_vrm_values
+        js_values = ["null" if value != value else str(value) for value in values]
+        self.map_web.page().runJavaScript(f"window.setVrmData({','.join(js_values)})")
+
+    def refresh_embedded_pages(self):
+        if self.map_web is not None and self.map_html is not None:
+            self.map_web.setHtml(self.map_html, QUrl("https://localhost/"))
+        if self.console_web is not None:
+            self.console_web.reload()
 
     def open_settings(self):
         password, ok = QInputDialog.getText(self, "FleetDash Settings", "Enter settings password:", QLineEdit.EchoMode.Password)
@@ -732,6 +956,13 @@ class FleetDash(QMainWindow):
               font:700 18px Arial,sans-serif;backdrop-filter:blur(8px)}
             .gauge small{display:block;margin-bottom:3px;color:#a6bbcf;font-size:10px;letter-spacing:.09em;text-transform:uppercase}
             .gauge .soc{color:#27d49a}.gauge .speed{color:#43cfff}
+            .battery-panel{display:flex;gap:8px;padding:9px;border:1px solid rgba(138,186,255,.42);border-radius:16px;
+              background:rgba(6,17,29,.9);box-shadow:0 4px 16px rgba(0,0,0,.32);backdrop-filter:blur(8px)}
+            .battery-dial{--fill:0%;--dial:#27d49a;width:64px;height:64px;position:relative;display:grid;place-items:center;
+              border-radius:50%;background:conic-gradient(var(--dial) var(--fill),rgba(138,186,255,.18) 0)}
+            .battery-dial:before{content:"";position:absolute;inset:5px;border-radius:50%;background:#071523;border:1px solid rgba(138,186,255,.25)}
+            .battery-center{position:relative;z-index:1;text-align:center;color:#f2f7ff;font:700 12px Arial,sans-serif}
+            .battery-center small{display:block;margin-bottom:3px;color:#a6bbcf;font:700 8px Arial,sans-serif;letter-spacing:.08em}
             .recenter{border:1px solid #08a8ff;border-radius:10px;
               padding:10px 13px;background:rgba(6,17,29,.9);color:#f2f7ff;font:700 12px Arial,sans-serif;
               box-shadow:0 4px 16px rgba(0,0,0,.28);cursor:pointer}
@@ -751,16 +982,25 @@ class FleetDash(QMainWindow):
               icon:L.divIcon({className:'boat-icon',html:'<div class="boat-wrap" id="boatIcon"><svg viewBox="0 0 48 72" aria-label="Boat facing north"><path d="M24 2 C17 10 10 25 10 46 C10 58 16 67 24 70 C32 67 38 58 38 46 C38 25 31 10 24 2Z" fill="#08a8ff" stroke="#f2f7ff" stroke-width="3"/><path d="M17 29 L31 29 L34 43 L14 43Z" fill="#dff5ff" stroke="#07569a" stroke-width="2"/><path d="M20 47 L28 47 L28 56 L20 56Z" fill="#07569a"/></svg></div>',iconSize:[46,66],iconAnchor:[23,33]})
             }).addTo(map).bindPopup('Current vessel position');
             boat.setOpacity(0);
-            L.control.scale({imperial:false,position:'bottomleft'}).addTo(map);
+            L.control.scale({imperial:false,position:'bottomright'}).addTo(map);
             const hudControl=L.control({position:'topleft'});
             hudControl.onAdd=function(){
               const container=L.DomUtil.create('div','map-hud');
-              container.innerHTML='<div class="gauge"><small>Battery SOC</small><span class="soc" id="soc">--</span></div><div class="gauge"><small>Speed over ground</small><span class="speed" id="speed">--</span></div><div class="gauge"><small>Course</small><span class="speed" id="course">--</span></div><div class="gauge position"><small>Position</small><span id="position">Waiting for GPS</span></div>';
+              container.innerHTML='<div class="gauge"><small>Speed over ground</small><span class="speed" id="speed">--</span></div><div class="gauge"><small>Course</small><span class="speed" id="course">--</span></div><div class="gauge position"><small>Position</small><span id="position">Waiting for GPS</span></div>';
               L.DomEvent.disableClickPropagation(container);
               L.DomEvent.disableScrollPropagation(container);
               return container;
             };
             hudControl.addTo(map);
+            const batteryControl=L.control({position:'bottomleft'});
+            batteryControl.onAdd=function(){
+              const container=L.DomUtil.create('div','battery-panel');
+              container.innerHTML='<div class="battery-dial" id="voltageDial" style="--dial:#43cfff"><div class="battery-center"><small>VOLTS</small><span id="batteryVoltage">--</span></div></div><div class="battery-dial" id="currentDial" style="--dial:#ffbd4a"><div class="battery-center"><small>AMPS</small><span id="batteryCurrent">--</span></div></div><div class="battery-dial" id="socDial" style="--dial:#27d49a"><div class="battery-center"><small>SOC</small><span id="batterySoc">--</span></div></div>';
+              L.DomEvent.disableClickPropagation(container);
+              L.DomEvent.disableScrollPropagation(container);
+              return container;
+            };
+            batteryControl.addTo(map);
             const recenterControl=L.control({position:'topright'});
             recenterControl.onAdd=function(){
               const container=L.DomUtil.create('div','leaflet-control');
@@ -778,8 +1018,18 @@ class FleetDash(QMainWindow):
               return container;
             };
             recenterControl.addTo(map);
-            window.setVrmData=function(soc,speed,lat,lon,course){
-              if(Number.isFinite(soc)) document.getElementById("soc").textContent=Math.round(soc)+"%";
+            function setDial(id,value,text,percent){
+              if(!Number.isFinite(percent)) return;
+              document.getElementById(id).style.setProperty('--fill',Math.max(0,Math.min(100,percent))+"%");
+              document.getElementById(text).textContent=value;
+            }
+            window.setVrmData=function(soc,speed,lat,lon,course,voltage,current){
+              if(Number.isFinite(soc)) setDial("socDial",Math.round(soc)+"%","batterySoc",soc);
+              if(Number.isFinite(voltage)){
+                const nominalMax=voltage<20?16:(voltage<35?32:64);
+                setDial("voltageDial",voltage.toFixed(1),"batteryVoltage",(voltage/nominalMax)*100);
+              }
+              if(Number.isFinite(current)) setDial("currentDial",current.toFixed(1),"batteryCurrent",(Math.abs(current)/200)*100);
               if(Number.isFinite(speed)) document.getElementById("speed").textContent=(speed*2.23694).toFixed(1)+" mph";
               if(Number.isFinite(course)){
                 const heading=((course%360)+360)%360;
@@ -787,13 +1037,12 @@ class FleetDash(QMainWindow):
                 document.getElementById("boatIcon").style.transform="rotate("+heading+"deg)";
               }
               if(Number.isFinite(lat)&&Number.isFinite(lon)&&Math.abs(lat)<=90&&Math.abs(lon)<=180){
-                const previous=boat.getLatLng();
                 boatPosition=[lat,lon];
                 boat.setLatLng(boatPosition);
                 boat.setOpacity(1);
                 document.getElementById("position").textContent=lat.toFixed(5)+", "+lon.toFixed(5);
                 if(!hasGpsFix){map.setView(boatPosition,13,{animate:false});hasGpsFix=true;}
-                else if(following && map.distance(previous,boatPosition)>2) map.panTo(boatPosition,{animate:false});
+                else if(following && map.distance(map.getCenter(),boatPosition)>1) map.panTo(boatPosition,{animate:false});
               }
             };
             let following=true;
@@ -808,8 +1057,10 @@ class FleetDash(QMainWindow):
             setTimeout(()=>map.invalidateSize({animate:false}),250);
             </script></body></html>
             """
-            web.setHtml(html, QUrl("https://localhost/"))
             self.map_web = web
+            self.map_html = html
+            web.loadFinished.connect(self.push_map_values)
+            web.setHtml(self.map_html, QUrl("https://localhost/"))
             map_layout.addWidget(web, 1)
         else:
             map_layout.addWidget(make_label("Map preview needs PySide6 Qt WebEngine.", 14, MUTED, True))
@@ -825,12 +1076,6 @@ class FleetDash(QMainWindow):
         self.gps_status_label = make_label("● GPS • Waiting for fix", 10, MUTED, True)
         row.addWidget(self.gps_status_label)
         row.addStretch()
-        row.addWidget(make_label("BATTERY", 9, MUTED, True))
-        self.voltage_label = make_label("-- V", 11, TEXT, True)
-        row.addWidget(self.voltage_label)
-        row.addSpacing(8)
-        self.current_label = make_label("-- A", 11, TEXT, True)
-        row.addWidget(self.current_label)
         layout.addWidget(status)
         return page
 
@@ -920,6 +1165,7 @@ class FleetDash(QMainWindow):
             browser_layout = QVBoxLayout(browser_panel)
             browser_layout.setContentsMargins(4, 4, 4, 4)
             browser = QWebEngineView()
+            self.console_web = browser
             console_url = self.settings.value("vrm_url", REMOTE_CONSOLE_URL)
             browser.setUrl(QUrl(console_url))
             browser_layout.addWidget(browser)
